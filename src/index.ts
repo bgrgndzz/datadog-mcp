@@ -4,6 +4,13 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
+function jsonParse<T>(val: unknown): T | unknown {
+  if (typeof val === "string") {
+    try { return JSON.parse(val); } catch { return val; }
+  }
+  return val;
+}
+
 const DD_API_KEY = process.env.DD_API_KEY;
 const DD_APP_KEY = process.env.DD_APP_KEY;
 const DD_SITE = process.env.DD_SITE || "datadoghq.com";
@@ -67,7 +74,7 @@ server.tool(
         'End time - ISO 8601 datetime or relative like "now"'
       ),
     limit: z
-      .number()
+      .coerce.number()
       .min(1)
       .max(1000)
       .default(50)
@@ -76,10 +83,10 @@ server.tool(
       .enum(["timestamp", "-timestamp"])
       .default("-timestamp")
       .describe("Sort order: timestamp (oldest first) or -timestamp (newest first)"),
-    indexes: z
+    indexes: z.preprocess(jsonParse, z
       .array(z.string())
       .optional()
-      .describe("Specific log indexes to search. Defaults to all indexes."),
+      .describe("Specific log indexes to search. Defaults to all indexes.")),
     cursor: z
       .string()
       .optional()
@@ -158,18 +165,28 @@ server.tool(
   }
 );
 
-// Get a specific log by ID
+// Get a specific log by ID (uses search endpoint with narrow time window)
 server.tool(
   "get_log",
-  "Retrieve a specific Datadog log entry by its unique ID.",
+  "Retrieve a specific Datadog log entry by its unique ID. Requires the approximate timestamp of the log to narrow the search.",
   {
     log_id: z.string().describe("The unique ID of the log to retrieve"),
+    timestamp: z.string().describe("Approximate timestamp of the log (ISO 8601). Used to narrow the search window."),
   },
-  async ({ log_id }) => {
-    const data = (await ddRequest(
-      `/api/v2/logs/events/${encodeURIComponent(log_id)}`
-    )) as {
-      data?: {
+  async ({ log_id, timestamp }) => {
+    const logTime = new Date(timestamp);
+    const from = new Date(logTime.getTime() - 5 * 60 * 1000).toISOString();
+    const to = new Date(logTime.getTime() + 5 * 60 * 1000).toISOString();
+
+    const data = (await ddRequest("/api/v2/logs/events/search", {
+      method: "POST",
+      body: JSON.stringify({
+        filter: { query: "*", from, to },
+        page: { limit: 1000 },
+        sort: "-timestamp",
+      }),
+    })) as {
+      data?: Array<{
         id: string;
         attributes?: {
           timestamp?: string;
@@ -180,14 +197,20 @@ server.tool(
           attributes?: Record<string, unknown>;
           tags?: string[];
         };
-      };
+      }>;
     };
 
-    const log = data.data;
-    const attrs = log?.attributes || {};
+    const log = (data.data || []).find((l) => l.id === log_id);
 
+    if (!log) {
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify({ error: "Log not found" }, null, 2) }],
+      };
+    }
+
+    const attrs = log.attributes || {};
     const result = {
-      id: log?.id,
+      id: log.id,
       timestamp: attrs.timestamp,
       status: attrs.status,
       service: attrs.service,
@@ -216,7 +239,7 @@ server.tool(
       .default("now-1h")
       .describe('Start time (e.g. "now-1h", "now-24h")'),
     to: z.string().default("now").describe("End time"),
-    compute: z
+    compute: z.preprocess(jsonParse, z
       .array(
         z.object({
           aggregation: z
@@ -236,15 +259,16 @@ server.tool(
             .describe("Whether to return a total or timeseries"),
         })
       )
-      .describe("List of computations to perform"),
-    group_by: z
+      .describe("List of computations to perform")),
+    group_by: z.preprocess(jsonParse, z
       .array(
         z.object({
           facet: z.string().describe("The facet/attribute to group by (e.g. @service, status)"),
-          limit: z.number().default(10).describe("Max groups to return"),
+          limit: z.coerce.number().default(10).describe("Max groups to return"),
           sort: z
             .object({
-              aggregation: z.string(),
+              type: z.enum(["measure", "alphabetical"]).default("measure").describe("Sort type: measure (by computed value) or alphabetical (by facet value)"),
+              aggregation: z.string().describe("The aggregation to sort by (e.g. count)"),
               order: z.enum(["asc", "desc"]).default("desc"),
             })
             .optional()
@@ -252,7 +276,7 @@ server.tool(
         })
       )
       .optional()
-      .describe("Group results by facets/attributes"),
+      .describe("Group results by facets/attributes")),
   },
   async ({ query, from, to, compute, group_by }) => {
     const body: Record<string, unknown> = {
@@ -267,7 +291,13 @@ server.tool(
         group_by: group_by.map((g) => ({
           facet: g.facet,
           limit: g.limit,
-          ...(g.sort && { sort: g.sort }),
+          ...(g.sort && {
+            sort: {
+              type: g.sort.type,
+              aggregation: g.sort.aggregation,
+              order: g.sort.order,
+            },
+          }),
         })),
       }),
     };
@@ -283,19 +313,6 @@ server.tool(
   }
 );
 
-// List log indexes
-server.tool(
-  "list_indexes",
-  "List all Datadog log indexes with their configuration including filters, retention, and daily limits.",
-  {},
-  async () => {
-    const data = await ddRequest("/api/v1/logs/indexes");
-
-    return {
-      content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
-    };
-  }
-);
 
 async function main() {
   const transport = new StdioServerTransport();

@@ -1,0 +1,35 @@
+{
+  "name": "datadog-logs-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for querying Datadog logs",
+  "type": "module",
+  "bin": {
+    "datadog-logs-mcp": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "mcp",
+    "datadog",
+    "logs",
+    "model-context-protocol",
+    "claude"
+  ],
+  "author": "bgrgndzz",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "zod": "^3.25.67"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "@types/node": "^22.15.21"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ]
+}
